@@ -35,15 +35,18 @@ function refineExperiences(stateDir, { ecfg = EXPERIENCE_DEFAULTS, at = Date.now
   });
 
   const clusters = [];
+  // 相似度分两截算（2026-12-12）：场景是否同一件事，权重 0.7；做法措辞是否一致，权重 0.3。
+  // 以前把 scene+action 拼成一串直接比，问题有两个：动作字多就把比例带偏（"同一场景不同做法"
+  // 也会被并），而动作里的英文参数名被整词化以后又让真正的改写对不上号。分开算更贴近本意。
+  const pairSim = (a, b) => 0.7 * overlapScore(bigrams(a.scene || ''), bigrams(b.scene || ''))
+    + 0.3 * overlapScore(bigrams(a.action || ''), bigrams(b.action || ''));
   for (const it of order) {
-    const ib = bigrams(`${it.scene || ''} ${it.action || ''}`);
     let placed = false;
     for (const c of clusters) {
       // 只在同层合并：observe 草稿交给 promoteExperiences 升级，不在这里被 strategy 吞并。
       if (normalizeLayer(c.rep) !== normalizeLayer(it)) continue;
       if (c.rep.outcome !== it.outcome) continue; // 结论不同的绝不合并
-      const rb = bigrams(`${c.rep.scene || ''} ${c.rep.action || ''}`);
-      const s = overlapScore(ib, rb);
+      const s = pairSim(it, c.rep);
       if (s >= threshold) { c.members.push(it); c.sims.push(Number(s.toFixed(2))); placed = true; break; }
     }
     if (!placed) clusters.push({ rep: it, members: [it], sims: [] });
