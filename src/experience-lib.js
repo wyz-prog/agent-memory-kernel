@@ -195,7 +195,8 @@ function acquireStoreLock(stateDir, { waitMs = 3000, staleMs = 10000 } = {}) {
       try { stale = Date.now() - fs.statSync(file).mtimeMs > staleMs; } catch { stale = false; }
       if (stale) { try { fs.unlinkSync(file); } catch { /* 被人先删了 */ } continue; }
       if (Date.now() >= deadline) return { ok: false, file, error: '锁等待超时' };
-      sleepMs(20);
+      // 退避加抖动：固定 20ms 会让 8 个进程排成整齐的队列反复撞同一时刻（活锁）。
+      sleepMs(10 + Math.floor(Math.random() * 40));
     }
   }
 }
@@ -280,12 +281,20 @@ function normalizeItem(it) {
 
 export function loadExperiences(stateDir, ecfg = EXPERIENCE_DEFAULTS) {
   const file = storePath(stateDir);
+  // readIds 是"我这份快照当时读到过哪些 id"，不可枚举（不进 JSON、不影响比较）。
+  // 写前合并要靠它区分两件看起来一样的事：别人在我读完之后新写的（要并回来）、
+  // 我这次主动删/淘汰的（不许复活）。时间戳判不出来——条目是先造对象后读盘的，
+  // createdAt 可能比快照的 updatedAt 还早（2026-12-11 实测漏一条的根因）。
+  const stash = (store) => {
+    Object.defineProperty(store, 'readIds', { value: new Set(store.items.map((i) => i.id)), enumerable: false });
+    return store;
+  };
   try {
     const d = JSON.parse(fs.readFileSync(file, 'utf8'));
     const items = Array.isArray(d?.items) ? d.items.map(normalizeItem) : [];
-    return { version: 1, updatedAt: Number(d?.updatedAt) || 0, items };
+    return stash({ version: 1, updatedAt: Number(d?.updatedAt) || 0, items });
   } catch {
-    return { version: 1, updatedAt: 0, items: [] };
+    return stash({ version: 1, updatedAt: 0, items: [] });
   }
 }
 
@@ -995,34 +1004,54 @@ function persist(stateDir, store, ecfg, hist = {}) {
   const lock = acquireStoreLock(stateDir);
   try {
     // 兜底合并：只把"别人在我读完之后新写的条目"按 id 并回来。
-    // 判据是 createdAt > 我这份快照的 updatedAt —— 旧条目即使被我在这次改里
-    // 淘汰/删掉了，createdAt 一定早于我读盘的时刻，所以不会被复活。
+    // 判据优先用 readIds（我读盘时见过的 id 集合）：不在 mine、也不在 readIds 的 = 别人后写的；
+    // 在 readIds 里但我这次删掉了的 = 我主动淘汰的，不复活。
+    // 合并**与锁无关**：锁超时是 fail-open 照写，那一笔如果不合并，就是整段覆盖别人的新增
+    //（2026-12-11 CI 偶发丢 1 条的第二个来源）。
     const baseUpdatedAt = Number(store.updatedAt) || 0;
+    const readIds = store.readIds instanceof Set ? store.readIds : null;
     let mergedFromDisk = 0;
-    if (lock.ok) {
-      try {
-        const disk = JSON.parse(fs.readFileSync(storePath(stateDir), 'utf8'));
-        if (Array.isArray(disk?.items) && Number(disk.updatedAt) > baseUpdatedAt) {
-          const mine = new Set(store.items.map((i) => i.id));
-          const extra = disk.items.filter((i) => i && i.id && !mine.has(i.id) && (Number(i.createdAt) || 0) > baseUpdatedAt);
-          if (extra.length) {
-            store.items.push(...extra);
-            mergedFromDisk = extra.length;
-          }
-        }
-      } catch { /* 文件不存在/半截：按我这份写 */ }
+    const mergeFrom = (diskItems) => {
+      if (!Array.isArray(diskItems)) return 0;
+      const mine = new Set(store.items.map((i) => i.id));
+      const extra = diskItems.filter((i) => {
+        if (!i || !i.id || mine.has(i.id)) return false;
+        if (readIds) return !readIds.has(i.id); // 快照口径：读的时候没有 = 别人后写的
+        return (Number(i.createdAt) || 0) > baseUpdatedAt; // 没有快照的旧调用方退回时间戳口径
+      });
+      if (extra.length) store.items.push(...extra);
+      return extra.length;
+    };
+    try {
+      mergedFromDisk += mergeFrom(JSON.parse(fs.readFileSync(storePath(stateDir), 'utf8'))?.items);
+    } catch { /* 文件不存在/半截：按我这份写 */ }
+
+    // 读回校验 + 重放（无锁也可能并行）：锁超时 fail-open 时两个进程都拿到锁之外的机会，
+    // A 读完盘、B 也读完盘、A 先写、B 后写 —— B 那笔合并发生在 A 写之前，于是 A 的条目被覆盖。
+    // 兜法：写完立刻读回来，只要"我这份里的 id 有缺"就说明被盖了，把盘上的并进来再写一遍。
+    // 每次重放都会带上对手那笔，所以最多 3 次必然收敛。
+    let replayed = 0;
+    for (let pass = 0; pass < 4; pass += 1) {
+      store.updatedAt = Date.now();
+      atomicWrite(storePath(stateDir), JSON.stringify(store, null, 2) + '\n');
+      let disk = null;
+      try { disk = JSON.parse(fs.readFileSync(storePath(stateDir), 'utf8')); } catch { break; }
+      const onDisk = new Set((Array.isArray(disk?.items) ? disk.items : []).map((i) => i?.id));
+      const lost = store.items.some((i) => !onDisk.has(i.id));
+      if (!lost) break;
+      replayed += 1;
+      mergedFromDisk += mergeFrom(disk?.items);
     }
-    store.updatedAt = Date.now();
-    atomicWrite(storePath(stateDir), JSON.stringify(store, null, 2) + '\n');
     appendHistory(stateDir, {
       at: store.updatedAt,
       ...hist,
       ...(mergedFromDisk ? { mergedFromDisk } : {}),
+      ...(replayed ? { replayed } : {}),
       ...(lock.ok ? {} : { lockTimeout: true }),
       total: store.items.length,
       ids: store.items.map((i) => i.id)
     }, ecfg);
-    return { ok: true, total: store.items.length, ...(mergedFromDisk ? { mergedFromDisk } : {}) };
+    return { ok: true, total: store.items.length, ...(mergedFromDisk ? { mergedFromDisk } : {}), ...(replayed ? { replayed } : {}) };
   } catch (error) {
     return { ok: false, error: `保存失败：${error?.message ?? error}` };
   } finally {
