@@ -19,6 +19,7 @@ import { detectViolation } from './policy.js';
 import { bailianEmbed, cosine } from './embedder.js';
 // 结果回流账本（B 期）：D 期的权重、升级、GC 全部靠它判，不再靠"时间越久越弱"那种匀速衰减。
 import { readUsage } from './experience-feedback.js';
+import { recordRecall } from './experience-metrics.js';
 import { atomicWriteText as atomicWrite } from './shared-utils.js';
 // C-4 第一批：代谢/修订域已外移到 experience-metabolism.js，此处留薄包装。
 import { createExperienceMetabolism } from './experience-metabolism.js';
@@ -466,12 +467,19 @@ function overlapScore(a, b) {
  * 召回：按当前消息找最相关的经验。
  * 打分 = 场景相似度 * 0.65 + 权重 * 0.35，低于 minScore 的丢弃。
  */
-export function recallExperiences(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, rankBoost = null, admitExtra = null } = {}) {
-  if (ecfg.enabled === false) return [];
+export function recallExperiences(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, rankBoost = null, admitExtra = null, via = '' } = {}) {
+  const ret = (list) => {
+    // 主动查询埋点（2026-12-11 晚）：只有宿主自己发起的召回才记 via='tool'。
+    // 唤醒注入走 semanticRecall（那边统一记 via='inject'），这里不传 via 就不写盘，
+    // 避免同一次召回被记两遍、把"主动查询率"算成两倍。
+    if (via === 'tool') { try { recordRecall(stateDir, { via: 'tool', n: list.length, qlen: String(queryText || '').length }); } catch { /* 观测不影响召回 */ } }
+    return list;
+  };
+  if (ecfg.enabled === false) return ret([]);
   const { items } = loadExperiences(stateDir, ecfg);
-  if (!items.length) return [];
+  if (!items.length) return ret([]);
   const q = bigrams(queryText);
-  if (!q.size) return [];
+  if (!q.size) return ret([]);
   const topN = Number.isFinite(Number(limit)) ? Number(limit) : ecfg.injectTopN;
   // 第二条字面通道（2026-12-11）：BM25。bigram 重合对「住哪 / 住址」这类换说法会判 0，
   // BM25 靠 IDF 与长度归一还能给分。两通道各自过闸后一起参与排序，不做硬性二选一。
@@ -508,7 +516,7 @@ export function recallExperiences(stateDir, queryText, { ecfg = EXPERIENCE_DEFAU
     scored.push({ ...it, _score: score * trustFactor, _base: score, _trust: Number.isFinite(trust) ? trust : 0.5, _sim: sim, _bm25: bm, _layer: normalizeLayer(it) });
   }
   scored.sort((x, y) => y._score - x._score);
-  return scored.slice(0, Math.max(1, topN));
+  return ret(scored.slice(0, Math.max(1, topN)));
 }
 
 /**

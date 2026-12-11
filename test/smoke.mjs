@@ -93,6 +93,17 @@ const semDegraded = await M.semanticRecall(stateDir, '半夜发牢骚要不要�
 assert.deepEqual(semDegraded.map((i) => i.id), litOnly.map((i) => i.id));
 ok('语义通道在没有 embedder 时与字面召回完全一致（不绑厂商、静默降级）');
 
+// 5.7 记忆面板：空库不许炸，率值必须是 null（0 会被误读成"算过且为零"）
+const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-kernel-empty-'));
+const mm = M.memoryMetrics(emptyDir);
+assert.equal(mm.inject.rounds, 0);
+assert.equal(mm.inject.coverage, null);
+assert.equal(mm.usage.conversion, null);
+assert.equal(M.healthOf(mm).level, 'info');
+// 埋点也不许炸：没有 experience/ 目录时写一次召回应当静默返回
+assert.equal(typeof M.recordRecall(emptyDir, { via: 'tool', n: 1 }).ok, 'boolean');
+ok('记忆面板：空库返回 null 率值、埋点静默不炸');
+
 // 6. 代谢不应炸（没有配置时不空转、直接返回）
 const mb = await M.maybeMetabolize(stateDir, {});
 assert.equal(typeof mb.ok, 'boolean');

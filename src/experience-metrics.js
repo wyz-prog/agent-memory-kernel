@@ -1,0 +1,215 @@
+// 记忆面板（2026-12-11 晚，可观测短板）——把散在四个账本里的数，收成一张能判死的表。
+//
+// 为什么要有这一层：
+//   之前 inject-stats 记"这轮注入了多少字"、usage 记"后来对没对上"，但没人把它们
+//   摆在一起看。结果是"记忆到底有没有用"这个问题只能靠翻文件回答，属于有数据、没指标。
+//   社区（LangSmith / Mem0 的 observability 口径、Anthropic 的记忆评测文）把可观测拆成
+//   两个必答项：① 命中率（召回的东西有多少真的被用上）② 主动查询率（agent 自己想
+//   起来查记忆的比例）。前者我们靠 usage 的三个信号能算，后者此前**根本没有分母**。
+//
+// 本地优先级（第一版只做能直接判死的，不做画图）：
+//   coverage    注入覆盖率 = 有命中的唤醒轮 / 总唤醒轮
+//   conversion  复查命中率 = repeat / (repeat + bad + silent)
+//   proactive   主动查询率 = 宿主自己调 再查一遍 的次数 / 百轮唤醒
+//   semantic    语义通道可用率 / 降级次数 / 向量覆盖
+//   safety      锁超时、观测截断这类"静默降级"的出现次数
+//
+// 边界：纯读本地账本，零模型调用、零网络；任何一项读不到就记 0，不抛异常。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { readJsonl } from './shared-utils.js';
+
+function expDir(stateDir) {
+  return path.join(stateDir, 'experience');
+}
+
+/** 每次召回记一行：谁发起的（inject=唤醒注入 / tool=宿主自己查）、召回几条、走没走语义。 */
+export function recallLogPath(stateDir) {
+  return path.join(expDir(stateDir), 'recall.jsonl');
+}
+
+export function recordRecall(stateDir, entry = {}, { keep = 2000 } = {}) {
+  try {
+    const file = recallLogPath(stateDir);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const row = {
+      at: Number(entry.at) || Date.now(),
+      via: entry.via === 'inject' ? 'inject' : 'tool',
+      n: Number(entry.n) || 0,
+      sem: entry.sem === true,
+      degrade: entry.degrade === true,
+      // vec = 带向量的条目数，items = 库里总条目数。**分开记**：面板里现算覆盖率，
+      // 否则一旦把"条数"当"比例"，就会出现 12800% 这种数。
+      vec: Number(entry.vec) || 0,
+      items: Number(entry.items) || 0,
+      qlen: Number(entry.qlen) || 0
+    };
+    fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
+    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+    const max = Math.max(200, Number(keep) || 2000);
+    if (lines.length > max) fs.writeFileSync(file, lines.slice(-max).join('\n') + '\n', 'utf8');
+    return { ok: true };
+  } catch {
+    return { ok: false }; // 观测失败不影响召回
+  }
+}
+
+function pct(a, b) {
+  return b ? Number((a / b).toFixed(3)) : null;
+}
+
+/**
+ * 汇总面板。所有字段都能直接判死，不做修饰。
+ * @param {string} stateDir
+ * @param {{window?:number, ecfg?:object}} [opt] window = 看最近多少轮（默认全部，账本本身有界）
+ */
+export function memoryMetrics(stateDir, { window = 500, ecfg = {} } = {}) {
+  const w = Math.max(20, Number(window) || 500);
+  const inject = readJsonl(path.join(expDir(stateDir), 'inject-stats.jsonl'), { limit: w });
+  const usage = readJsonl(path.join(expDir(stateDir), 'usage.jsonl'), { limit: 4000 });
+  const recall = readJsonl(recallLogPath(stateDir), { limit: 4000 });
+
+  // ── 注入侧（分母：唤醒轮）──────────────────────────────────────────
+  let rounds = 0; let hitRounds = 0; let overBudget = 0; let squeezed = 0;
+  for (const r of inject) {
+    rounds++;
+    if ((Number(r?.expHits) || 0) > 0) hitRounds++;
+    if (r?.overBudget) overBudget++;
+    if (r?.squeezed) squeezed++;
+  }
+  const avgChars = rounds
+    ? Math.round(inject.reduce((a, r) => a + (Number(r?.expChars) || 0), 0) / rounds)
+    : 0;
+
+  // ── 回流侧（分母：有效判定 = repeat + bad + silent）─────────────────
+  let repeat = 0; let bad = 0; let silent = 0;
+  const byId = {};
+  for (const r of usage) {
+    const ids = Array.isArray(r?.ids) ? r.ids : [];
+    if (r?.signal === 'repeat') repeat++;
+    else if (r?.signal === 'bad') bad++;
+    else if (r?.signal === 'silent') silent++;
+    else continue;
+    for (const id of ids) {
+      const cur = byId[id] || { repeat: 0, bad: 0, silent: 0 };
+      cur[r.signal]++;
+      byId[id] = cur;
+    }
+  }
+  const judged = repeat + bad + silent;
+
+  // ── 主动查询侧（分母仍是唤醒轮，这样两个率能直接比）────────────────
+  const toolCalls = recall.filter((r) => r.via === 'tool');
+  const toolHits = toolCalls.filter((r) => (Number(r.n) || 0) > 0).length;
+  const injectCalls = recall.filter((r) => r.via === 'inject');
+
+  // 回流只覆盖"注入过"的轮次，主动查询那部分没有 usage 信号（宿主自己查到的东西
+  // 是否用上了，现在还没办法判——这是下一步，不在这里假装能算）。
+  const perHundred = rounds ? Number(((toolCalls.length / rounds) * 100).toFixed(1)) : 0;
+
+  const top = Object.entries(byId)
+    .map(([id, s]) => ({ id, ...s, score: s.repeat - s.bad }))
+    .sort((a, b) => b.score - a.score || b.repeat - a.repeat)
+    .slice(0, 5);
+
+  return {
+    at: Date.now(),
+    window: w,
+    inject: {
+      rounds, hitRounds, coverage: pct(hitRounds, rounds), avgChars, overBudget, squeezed
+    },
+    usage: {
+      repeat, bad, silent, judged,
+      // 主指标：召回里真被用上的比例。把 silent 放进分母是刻意的——
+      // 只算 repeat/(repeat+bad) 会把"库里的东西多数没人用"这件事藏起来。
+      conversion: pct(repeat, judged),
+      wrongRate: pct(bad, judged)
+    },
+    proactive: {
+      calls: toolCalls.length, hitCalls: toolHits,
+      hitRate: pct(toolHits, toolCalls.length),
+      perHundredRounds: perHundred,
+      ratio: toolCalls.length + injectCalls.length
+        ? pct(toolCalls.length, toolCalls.length + injectCalls.length)
+        : null
+    },
+    semantic: {
+      injectCalls: injectCalls.length,
+      withSem: injectCalls.filter((r) => r.sem).length,
+      degraded: injectCalls.filter((r) => r.degrade).length,
+      vectorCoverage: (() => {
+        const vec = injectCalls.reduce((a, r) => a + (Number(r.vec) || 0), 0);
+        const items = injectCalls.reduce((a, r) => a + (Number(r.items) || 0), 0);
+        return items ? Number(Math.min(1, vec / items).toFixed(3)) : null;
+      })(),
+      vectorCount: injectCalls.length ? Number(injectCalls[injectCalls.length - 1].vec) || 0 : 0
+    },
+    top
+  };
+}
+
+/** 阈值告警：只报能动手的，不报"可以更好"。 */
+export function healthOf(m, { ecfg = {} } = {}) {
+  const alerts = [];
+  const add = (level, code, msg) => alerts.push({ level, code, msg });
+
+  if (m.inject.rounds < 20) {
+    add('info', 'sample-thin', `样本只有 ${m.inject.rounds} 轮，率值先别当真`);
+  }
+  const conv = m.usage.conversion;
+  // 判据要挑"能被复现"的样本：repeat 与 bad 都是"这条经验真的又碰上了场景"，
+  // silent 只是"没再碰上"。我们的经验全是技术排障场景，日常对话基本不复现，
+  // silent 天然占大头——拿它当分母，命中率会结构性为 0，久了没人看告警（alert fatigue）。
+  const recurring = m.usage.repeat + m.usage.bad;
+  // 只有"确实复现过至少 3 次"时，命中率才有统计意义；0 次复现是另一条信息（no-recurrence），
+  // 由 high-wrong 单独报"判错多"，不在这里重复喊同一件事。
+  if (m.usage.repeat >= 3 && recurring >= 8 && conv !== null && conv < 0.25) {
+    add('warn', 'low-conversion', `复查命中率 ${(conv * 100).toFixed(1)}%，注入的多数没派上用场`);
+  }
+  if (m.usage.repeat === 0 && m.usage.judged >= 20) {
+    add('info', 'no-recurrence', `样本里 0 次场景复现（silent ${m.usage.silent}/${m.usage.judged}）——经验场景与日常对话不重叠，命中率这条暂时不能当主指标`);
+  }
+  if (m.usage.judged >= 20 && m.usage.wrongRate !== null && m.usage.wrongRate > 0.2) {
+    add('warn', 'high-wrong', `判错率 ${(m.usage.wrongRate * 100).toFixed(1)}%，召回时机有问题`);
+  }
+  if (m.inject.rounds >= 50 && m.proactive.calls === 0) {
+    add('warn', 'no-proactive', '宿主自己一次都没主动查过记忆（再查一遍 0 次）');
+  }
+  if (m.inject.rounds >= 50 && m.proactive.perHundredRounds < 1) {
+    add('info', 'low-proactive', `主动查询 ${m.proactive.perHundredRounds} 次/百轮，偏低`);
+  }
+  if (m.semantic.injectCalls >= 20 && m.semantic.degraded / Math.max(1, m.semantic.injectCalls) > 0.1) {
+    add('warn', 'semantic-degrade', `语义通道降级 ${m.semantic.degraded} 次，占注入轮 >10%`);
+  }
+  if (m.inject.overBudget > 0) {
+    add('info', 'over-budget', `${m.inject.overBudget} 轮注入超预算被压`);
+  }
+  const ecfgOn = ecfg?.enabled !== false;
+  if (!ecfgOn) add('warn', 'disabled', '经验层被配置关掉了');
+
+  const worst = alerts.some((a) => a.level === 'warn') ? 'warn' : alerts.length ? 'info' : 'ok';
+  return { level: worst, alerts };
+}
+
+/** 给人看的一段（控制台/终端共用一套措辞，避免两处说法不一致）。 */
+export function formatMetrics(m, h) {
+  const p = (v) => (v === null ? '—' : `${(v * 100).toFixed(1)}%`);
+  const lines = [
+    `唤醒轮 ${m.inject.rounds} · 注入覆盖率 ${p(m.inject.coverage)} · 平均注入 ${m.inject.avgChars} 字`,
+    `复查命中率 ${p(m.usage.conversion)}（repeat ${m.usage.repeat} / bad ${m.usage.bad} / silent ${m.usage.silent}）`,
+    `主动查询 ${m.proactive.calls} 次（${m.proactive.perHundredRounds}/百轮，命中率 ${p(m.proactive.hitRate)}）`,
+    `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
+    `健康：${h.level === 'ok' ? '正常' : h.level}`
+  ];
+  for (const a of h.alerts) lines.push(`  · [${a.level}] ${a.msg}`);
+  return lines.join('\n');
+}
+
+export function _paths(stateDir) {
+  return {
+    inject: path.join(expDir(stateDir), 'inject-stats.jsonl'),
+    usage: path.join(expDir(stateDir), 'usage.jsonl'),
+    recall: recallLogPath(stateDir)
+  };
+}

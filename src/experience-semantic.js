@@ -20,6 +20,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { bailianEmbed, cosine } from './embedder.js';
 import { recallExperiences, EXPERIENCE_DEFAULTS } from './experience-lib.js';
+import { recordRecall } from './experience-metrics.js';
 
 export const SEMANTIC_DEFAULTS = {
   enabled: true,
@@ -153,22 +154,40 @@ async function embedQuery(text, sem, log, embed = bailianEmbed) {
  *
  * @returns {Promise<Array>} 与 recallExperiences 同形状（带 _score）
  */
-export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, sem = SEMANTIC_DEFAULTS, log = () => {}, embed = bailianEmbed } = {}) {
+export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, sem = SEMANTIC_DEFAULTS, log = () => {}, embed = bailianEmbed, warm = true } = {}) {
+  let mode = { sem: false, degrade: false, vec: 0, items: 0 };
+  const finish = (list) => {
+    // 面板埋点（2026-12-11 晚）：注入侧每次召回记一行，语义是否真跑了、降没降级、
+    // 库里有几成条目带向量——这三个数是"语义通道有没有在干活"的唯一证据。
+    // vec / items 分开记：覆盖率必须在面板里现算，别把"条数"当"比例"。
+    try { recordRecall(stateDir, { via: 'inject', n: list.length, qlen: String(queryText || '').length, ...mode }); } catch { /* 观测不影响注入 */ }
+    return list;
+  };
   const literal = recallExperiences(stateDir, queryText, { ecfg, limit, scope });
-  if (sem.enabled === false || !String(queryText || '').trim()) return literal;
+  if (sem.enabled === false || !String(queryText || '').trim()) return finish(literal);
   try {
     const cache = readVectorCache(stateDir);
-    if (!cache.model || cache.model !== sem.model || !Object.keys(cache.items).length) return literal;
-
-    const qv = await embedQuery(String(queryText), sem, log, embed);
-    if (!qv) return literal;
+    // 向量保温：库里有条目还没算向量时，顺手补一批（不 await，不给这轮回复加延迟）。
+    // 放在这里而不是放在 bridge，是为了让 bridge 只留一行接线——它是巨石，能不加就不加。
+    if (warm) void syncItemVectors(stateDir, { sem, log, embed }).catch(() => {});
+    mode.vec = Object.keys(cache.items).length;
 
     // 候选池是"库里所有条目"，不只看字面命中的那些——否则换说法永远进不来。
     const pool = [];
     try {
       const d = JSON.parse(fs.readFileSync(path.join(stateDir, 'experience', 'policy.json'), 'utf8'));
       if (Array.isArray(d.items)) pool.push(...d.items);
-    } catch { return literal; }
+    } catch { mode.degrade = true; return finish(literal); }
+    mode.items = pool.length;
+
+    if (!cache.model || cache.model !== sem.model || !Object.keys(cache.items).length) {
+      mode.degrade = true;
+      return finish(literal);
+    }
+
+    const qv = await embedQuery(String(queryText), sem, log, embed);
+    if (!qv) { mode.degrade = true; return finish(literal); }
+    mode.sem = true;
 
     const boost = new Map();
     const admit = new Set();
@@ -183,10 +202,11 @@ export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DE
       boost.set(it.id, c * sem.weight);
       if (c >= sem.admitGate) admit.add(it.id);
     }
-    if (!boost.size) return literal;
-    return recallExperiences(stateDir, queryText, { ecfg, limit, scope, rankBoost: boost, admitExtra: admit });
+    if (!boost.size) { mode.degrade = true; return finish(literal); }
+    return finish(recallExperiences(stateDir, queryText, { ecfg, limit, scope, rankBoost: boost, admitExtra: admit }));
   } catch (e) {
     log(`[语义召回] 降级为字面召回：${e?.message ?? e}`);
-    return literal;
+    mode.degrade = true;
+    return finish(literal);
   }
 }

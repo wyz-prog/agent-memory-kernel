@@ -57,3 +57,20 @@ export function withTimeoutUnref(promise, ms, label) {
     })
   ]);
 }
+
+// JSONL 读取（2026-12-11 晚收口）：content-source / desire / egress-guard / permission 四个模块
+// 各抄了一份逐字节相同的实现，arch-gate 把它记成「同名重复 4 处」。坏行跳过、文件不在返回空数组。
+export function readJsonl(file, { limit = 0 } = {}) {
+  let rows;
+  try {
+    rows = fs.readFileSync(file, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+      .filter(Boolean);
+  } catch {
+    return [];
+  }
+  const n = Number(limit);
+  return n > 0 ? rows.slice(-n) : rows;
+}
