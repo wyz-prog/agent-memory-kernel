@@ -1,0 +1,59 @@
+// C-1 重复工具收口：8 组逐字节真重复函数的唯一实现。
+// 导出名描述语义差异；各调用方用 `import { X as 原名 }` 保持调用点原样。
+import fs from 'node:fs';
+import path from 'node:path';
+
+export function clampIntFloor(v, def, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, Math.floor(n)));
+}
+
+export function clampIntRound(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+export function numClamped(v, fallback, min, max) {
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+}
+
+export function numOrDefault(v, dflt = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : dflt;
+}
+
+export function clampNumLoose(v, def, min, max) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return def;
+  return Math.min(max, Math.max(min, n));
+}
+
+export function clampNumStrict(v, lo, hi) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return null;
+  return Math.min(hi, Math.max(lo, n));
+}
+
+export function absPathJoin(root, file) {
+  return path.isAbsolute(file) ? file : path.join(root || '', file);
+}
+
+export function atomicWriteText(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, text, 'utf8');
+  fs.renameSync(tmp, file);
+}
+
+export function withTimeoutUnref(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label} 超时 ${ms}ms`)), ms);
+      timer.unref?.();
+    })
+  ]);
+}
