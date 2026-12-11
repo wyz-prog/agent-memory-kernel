@@ -74,3 +74,9 @@ export function readJsonl(file, { limit = 0 } = {}) {
   const n = Number(limit);
   return n > 0 ? rows.slice(-n) : rows;
 }
+
+// 整份 JSON 读取（2026-12-11 夜收口）：读不到 / 解析不了都返回 fallback，不抛。
+// 语义就是 memory-consolidate-lib / memory-scale 里那两行 try-catch，收一处免得长成第 8 份。
+export function readJson(file, fallback = null) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
