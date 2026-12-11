@@ -86,6 +86,13 @@ assert.equal(seenByOther, false);
 assert.equal(seenBySelf, true);
 ok('作用域：专属条目只给同名调用方，global 照旧放行');
 
+// 5.6 语义通道：默认 embedder 返回 null（本包不绑厂商），必须老实降级为字面召回
+assert.equal(typeof M.SEMANTIC_DEFAULTS, 'object');
+const litOnly = M.recallExperiences(stateDir, '半夜发牢骚要不要立刻回', { limit: 5 });
+const semDegraded = await M.semanticRecall(stateDir, '半夜发牢骚要不要立刻回', { limit: 5 });
+assert.deepEqual(semDegraded.map((i) => i.id), litOnly.map((i) => i.id));
+ok('语义通道在没有 embedder 时与字面召回完全一致（不绑厂商、静默降级）');
+
 // 6. 代谢不应炸（没有配置时不空转、直接返回）
 const mb = await M.maybeMetabolize(stateDir, {});
 assert.equal(typeof mb.ok, 'boolean');

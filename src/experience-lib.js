@@ -466,7 +466,7 @@ function overlapScore(a, b) {
  * 召回：按当前消息找最相关的经验。
  * 打分 = 场景相似度 * 0.65 + 权重 * 0.35，低于 minScore 的丢弃。
  */
-export function recallExperiences(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope } = {}) {
+export function recallExperiences(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, rankBoost = null, admitExtra = null } = {}) {
   if (ecfg.enabled === false) return [];
   const { items } = loadExperiences(stateDir, ecfg);
   if (!items.length) return [];
@@ -495,8 +495,11 @@ export function recallExperiences(stateDir, queryText, { ecfg = EXPERIENCE_DEFAU
     // 准入仍由 bigram 独裁（2026-12-11）：BM25 只参与**排序**，不做第二条准入通道。
     // 依据 test-experience-autoreflect ⑩ 的不变量——「长句只重叠一个 bigram 不该召回」。
     // 换说法（住哪 / 住址）的唯一正解是接 embedder，不是靠字面通道硬凑。
-    if (sim > 0 && sim >= minSim) { /* 过闸 */ } else continue;
-    const score = sim * 0.6 + w * 0.25 + conf * 0.15 + bm * 0.15;
+    // 2026-12-11 晚：语义通道（experience-semantic.js）通过 admitExtra 传入"向量上确实很近"的
+    // id，由它单独放行；不传就还是 bigram 独裁——所以旧调用方与旧测试的判据一个字都没变。
+    const admitted = sim > 0 && sim >= minSim;
+    if (!admitted && !(admitExtra && admitExtra.has(it.id))) continue;
+    const score = sim * 0.6 + w * 0.25 + conf * 0.15 + bm * 0.15 + (rankBoost ? Number(rankBoost.get(it.id)) || 0 : 0);
     if (score < ecfg.minScore) continue;
     // 来源信任只影响**排序**（系数 0.75~1.0），不改准入：
     // 否则老库一升级，整批 unknown 来源（trust 0.5）会大面积掉出注入，属于假回归。

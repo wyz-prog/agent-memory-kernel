@@ -50,7 +50,7 @@ function proposeRevise(stateDir, { id, patch = {}, expectedText = '', at = Date.
   if (ecfg.enabled === false) return { ok: false, error: '策略经验层现在是关着的。' };
   const store = loadExperiences(stateDir, ecfg);
   const item = store.items.find((i) => i.id === id);
-  if (!item) return { ok: false, error: '没找到这条经验（id 可能过期了，先查一遍这条经验）。' };
+  if (!item) return { ok: false, error: '没找到这条经验（id 可能过期了，先 再查一遍 查一遍）。' };
   const exp = String(expectedText || '').trim();
   if (exp && exp !== item.scene && exp !== `${item.scene}|${item.action}`) {
     return { ok: false, error: '这条经验已经变过了（和你给的原话对不上），重新查一遍再改。' };
@@ -125,7 +125,7 @@ function applyRevise(stateDir, { proposalId, expectedText = '', at = Date.now(),
 
 /**
  * E2：拒注入标记。宿主说"别再拿这个套我"时用：条目不删、可查，但召回不再看见。
- * 这是"降低召回"而不是"删除"（通用铁律：让宿主忘 = 降低召回，不是删行）。
+ * 这是"降低召回"而不是"删除"（通用铁律 的铁律：让宿主忘 = 降低召回，不是删行）。
  */
 function markExperienceNoInject(stateDir, { id, scene, noInject = true, reason = '', at = Date.now(), ecfg = EXPERIENCE_DEFAULTS } = {}) {
   if (ecfg.enabled === false) return { ok: false, error: '策略经验层现在是关着的。' };

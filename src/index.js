@@ -59,6 +59,7 @@ export {
 
 export { REVISE_TTL_MS } from './experience-metabolism.js';
 export { tokenize as bm25Tokenize, rank as bm25Rank } from './experience-bm25.js';
+export { SEMANTIC_DEFAULTS, semanticRecall, syncItemVectors, readVectorCache } from './experience-semantic.js';
 export { setPolicy, detectViolation } from './policy.js';
 export { cosine } from './embedder.js';
 export { readUsage, recordUsage } from './experience-feedback.js';
