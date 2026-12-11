@@ -64,7 +64,7 @@ function pct(a, b) {
  * @param {string} stateDir
  * @param {{window?:number, ecfg?:object}} [opt] window = 看最近多少轮（默认全部，账本本身有界）
  */
-export function memoryMetrics(stateDir, { window = 500, ecfg = {} } = {}) {
+export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null } = {}) {
   const w = Math.max(20, Number(window) || 500);
   const inject = readJsonl(path.join(expDir(stateDir), 'inject-stats.jsonl'), { limit: w });
   const usage = readJsonl(path.join(expDir(stateDir), 'usage.jsonl'), { limit: 4000 });
@@ -161,6 +161,9 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {} } = {}) {
       })(),
       vectorCount: injectCalls.length ? Number(injectCalls[injectCalls.length - 1].vec) || 0 : 0
     },
+    // 改库前信任复核（2026-12-12）：队列里堆了多少、多少条被降过级。
+    // 由调用方算好传进来 —— 这个模块只负责"报数"，不该反过来依赖 trust 模块。
+    trust,
     top
   };
 }
@@ -204,6 +207,12 @@ export function healthOf(m, { ecfg = {} } = {}) {
   if (m.semantic.injectCalls >= 20 && m.semantic.degraded / Math.max(1, m.semantic.injectCalls) > 0.1) {
     add('warn', 'semantic-degrade', `语义通道降级 ${m.semantic.degraded} 次，占注入轮 >10%`);
   }
+  // 信任复核队列：堆着没人处理才算问题；刚堆几小时不用喊。
+  if (m.trust?.pending >= 3 && (m.trust.days ?? 0) >= 7) {
+    add('warn', 'trust-queue-aging', `信任复核队列 ${m.trust.pending} 条待处理，最老一条 ${m.trust.days} 天——低信任经验在等裁决`);
+  } else if (m.trust?.pending > 0) {
+    add('info', 'trust-queue', `信任复核队列 ${m.trust.pending} 条待处理（最老 ${m.trust.days ?? 0} 天）`);
+  }
   if (m.inject.overBudget > 0) {
     add('info', 'over-budget', `${m.inject.overBudget} 轮注入超预算被压`);
   }
@@ -223,6 +232,10 @@ export function formatMetrics(m, h) {
     `主动查询 ${m.proactive.calls} 次（${m.proactive.perHundredRounds}/百轮，命中率 ${p(m.proactive.hitRate)}）`,
     `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）`,
     `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
+    // 没传就不印 —— 内核侧调用方不给这段，屏上不该凭空多一行 0。
+    ...(m.trust
+      ? [`信任复核：待处理 ${m.trust.pending ?? 0} 条 · 降级 ${m.trust.demoted ?? 0} 条（账本 ${m.trust.total ?? 0} 行）`]
+      : []),
     `健康：${h.level === 'ok' ? '正常' : h.level}`
   ];
   for (const a of h.alerts) lines.push(`  · [${a.level}] ${a.msg}`);
