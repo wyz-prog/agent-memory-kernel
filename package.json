@@ -1,0 +1,34 @@
+{
+  "name": "agent-memory-kernel",
+  "version": "0.1.0",
+  "private": false,
+  "description": "可移植的「经验/记忆」内核：写入、去重、召回、注入组块、精炼合并、快照回滚、代谢淘汰。不含任何人设、案例与凭据，策略与 embedding 由宿主注入。",
+  "type": "module",
+  "main": "src/index.js",
+  "files": [
+    "src/",
+    "README.md",
+    "BOUNDARY.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./src/index.js",
+    "./policy": "./src/policy.js",
+    "./embedder": "./src/embedder.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node test/smoke.mjs"
+  },
+  "keywords": [
+    "memory",
+    "experience",
+    "agent",
+    "llm",
+    "recall",
+    "long-term-memory"
+  ],
+  "license": "MIT"
+}

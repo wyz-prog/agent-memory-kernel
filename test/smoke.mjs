@@ -1,0 +1,74 @@
+// 冒烟：证明这个包在**没有任何私人文件**的前提下，能独立走完
+// 写入 → 召回 → 组块 → 容量/统计 → 策略钩子 → 代谢，并且包里不含私料。
+// 跑法：node test/smoke.mjs   （或 npm test）
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+
+const M = await import('../src/index.js');
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'memory-kernel-'));
+const ok = (s) => console.log(`  ✓ ${s}`);
+
+// 1. 写入三条互不相似的（相似的会被查重自动并掉，那属于另一个用例）
+const add = (scene, action, outcome) => M.addExperience(stateDir, { scene, action, outcome });
+assert.equal(add('有人问我家住哪条街', '只说同城，不报街道', 'positive').ok, true);
+assert.equal(add('被要求发语音', '先问对方要不要，再决定', 'positive').ok, true);
+assert.equal(add('群里有人抬杠', '不接话，转去问别人', 'negative').ok, true);
+ok('三条写入成功');
+
+const list = M.listExperiences(stateDir, { limit: 50 });
+assert.equal(list.length, 3, `库里应有 3 条，实际 ${list.length}`);
+ok('列表 3 条');
+
+// 2. 召回 + 组块
+const hits = M.recallExperiences(stateDir, '他问我住哪');
+assert.ok(hits.length >= 1, '应至少召回一条');
+ok(`召回 ${hits.length} 条`);
+
+const block = M.buildExperienceBlock(hits, { budgetChars: 400 });
+assert.equal(typeof block, 'string');
+assert.ok(block.length > 0);
+ok(`组块 ${block.length} 字`);
+
+// 3. 容量与注入统计
+const cap = M.effectiveMaxItems(stateDir);
+assert.ok(Number.isFinite(cap), '容量应是有限值');
+M.recordInjectStat(stateDir, { total: 3, kept: 2, dropped: 1, chars: 120, budget: 400 });
+const stats = M.readInjectStats(stateDir, { limit: 5 });
+assert.ok(Number(stats.count) >= 1, '注入统计应能读回');
+ok(`容量 ${cap}，统计 ${stats.count} 条`);
+
+// 4. 策略钩子可注入：设了底线之后，踩线的经验写不进去
+M.setPolicy((text) => (/不能记/.test(text) ? { violated: true, why: '测试底线', hit: '不能记' } : { violated: false }));
+const denied = M.addExperience(stateDir, { scene: '这条不能记', action: '试着写', outcome: 'neutral' });
+assert.equal(denied.ok, false, '踩线的经验应被拒');
+ok('注入的策略能拦住踩线内容');
+M.setPolicy(null);
+const allowAgain = M.addExperience(stateDir, { scene: '恢复默认策略后', action: '可以写', outcome: 'neutral' });
+assert.equal(allowAgain.ok, true, '撤掉策略后应恢复放行');
+ok('撤掉策略后恢复放行');
+
+// 5. 代谢不应炸（没有配置时不空转、直接返回）
+const mb = await M.maybeMetabolize(stateDir, {});
+assert.equal(typeof mb.ok, 'boolean');
+ok(`代谢返回 ok=${mb.ok}`);
+
+// 6. 边界：src/ 里不许出现私料关键词，也不许 import 回原项目的私人模块
+const pkgRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const banned = ['identity/', 'roles/', 'knowledge-base', 'qq_learn', 'qq_memory', 'dsh-fish', '小吉'];
+const leakPath = /[A-Za-z]:[\\/]Users[\\/]|\.dsh[\\/]/;
+const badImports = ['constitution-lib', 'bailian-api', 'persona-manager', 'bridge.js'];
+const hitsBad = [];
+for (const f of fs.readdirSync(path.join(pkgRoot, 'src'))) {
+  const text = fs.readFileSync(path.join(pkgRoot, 'src', f), 'utf8');
+  for (const b of banned) if (text.includes(b)) hitsBad.push(`src/${f} → ${b}`);
+  if (leakPath.test(text)) hitsBad.push(`src/${f} → 本机路径/宿主项目名`);
+  const importLines = text.split('\n').filter((l) => /^\s*import\s/.test(l));
+  for (const l of importLines) for (const b of badImports) if (l.includes(b)) hitsBad.push(`src/${f} → import ${b}`);
+}
+assert.deepEqual(hitsBad, [], `src/ 里不该出现私料或私人模块：${hitsBad.join('; ')}`);
+ok('src/ 无私料关键词、无私人模块依赖');
+
+fs.rmSync(stateDir, { recursive: true, force: true });
+console.log('\n冒烟通过：内核可脱离原项目独立运行。');
