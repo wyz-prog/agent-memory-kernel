@@ -104,6 +104,14 @@ assert.equal(M.healthOf(mm).level, 'info');
 assert.equal(typeof M.recordRecall(emptyDir, { via: 'tool', n: 1 }).ok, 'boolean');
 ok('记忆面板：空库返回 null 率值、埋点静默不炸');
 
+// 5.8 现查提示：只在"没注入 + 翻旧账"时开口，关掉就一个字不提
+const nudgeCfg = { experience: { recallNudge: { minGapMs: 60_000 } } };
+const said = M.recallNudge({ stateDir: emptyDir, key: 'k1', recent: '上次说的那件事', hits: 0, cfg: nudgeCfg });
+assert.ok(said.length > 0, '没注入 + 翻旧账 → 应提一句');
+assert.equal(M.recallNudge({ stateDir: emptyDir, key: 'k2', recent: '上次说的那件事', hits: 2, cfg: nudgeCfg }), '');
+assert.equal(M.recallNudge({ stateDir: emptyDir, key: 'k3', recent: '刚才那个笑话', hits: 0, cfg: nudgeCfg }), '');
+ok('现查提示：命中过不提、当下指代不提');
+
 // 6. 代谢不应炸（没有配置时不空转、直接返回）
 const mb = await M.maybeMetabolize(stateDir, {});
 assert.equal(typeof mb.ok, 'boolean');

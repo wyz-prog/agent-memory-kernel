@@ -64,3 +64,4 @@ export { setPolicy, detectViolation } from './policy.js';
 export { cosine } from './embedder.js';
 export { readUsage, recordUsage } from './experience-feedback.js';
 export { memoryMetrics, healthOf, formatMetrics, recordRecall } from './experience-metrics.js';
+export { recallNudge, detectCue, resolveRecallNudgeConfig } from './experience-recall-nudge.js';

@@ -69,6 +69,7 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {} } = {}) {
   const inject = readJsonl(path.join(expDir(stateDir), 'inject-stats.jsonl'), { limit: w });
   const usage = readJsonl(path.join(expDir(stateDir), 'usage.jsonl'), { limit: 4000 });
   const recall = readJsonl(recallLogPath(stateDir), { limit: 4000 });
+  const nudges = readJsonl(path.join(expDir(stateDir), 'recall-nudge.jsonl'), { limit: 2000 });
 
   // ── 注入侧（分母：唤醒轮）──────────────────────────────────────────
   let rounds = 0; let hitRounds = 0; let overBudget = 0; let squeezed = 0;
@@ -108,6 +109,16 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {} } = {}) {
   // 是否用上了，现在还没办法判——这是下一步，不在这里假装能算）。
   const perHundred = rounds ? Number(((toolCalls.length / rounds) * 100).toFixed(1)) : 0;
 
+  // ── 提示侧（2026-12-11 晚）：提了"可以现查"，宿主真的去查了吗 ────────────
+  // 只认 15 分钟内的查询：提示过夜再查不能算这条提示的功劳。
+  const WINDOW = 15 * 60 * 1000;
+  let converted = 0;
+  for (const n of nudges) {
+    const at = Number(n?.at) || 0;
+    if (!at) continue;
+    if (toolCalls.some((r) => { const t = Number(r?.at) || 0; return t >= at && t - at <= WINDOW; })) converted++;
+  }
+
   const top = Object.entries(byId)
     .map(([id, s]) => ({ id, ...s, score: s.repeat - s.bad }))
     .sort((a, b) => b.score - a.score || b.repeat - a.repeat)
@@ -133,6 +144,11 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {} } = {}) {
       ratio: toolCalls.length + injectCalls.length
         ? pct(toolCalls.length, toolCalls.length + injectCalls.length)
         : null
+    },
+    nudge: {
+      fired: nudges.length,
+      converted,
+      rate: pct(converted, nudges.length)
     },
     semantic: {
       injectCalls: injectCalls.length,
@@ -179,6 +195,12 @@ export function healthOf(m, { ecfg = {} } = {}) {
   if (m.inject.rounds >= 50 && m.proactive.perHundredRounds < 1) {
     add('info', 'low-proactive', `主动查询 ${m.proactive.perHundredRounds} 次/百轮，偏低`);
   }
+  // 提示了却一次没查：说明"提示"没有变成动作，得换触发条件或换措辞，不是加更多提示。
+  if (m.nudge.fired >= 10 && m.nudge.converted === 0) {
+    add('warn', 'nudge-ignored', `提醒宿主现查 ${m.nudge.fired} 次，一次都没去查（转化率 0）`);
+  } else if (m.nudge.fired >= 10 && m.nudge.rate !== null && m.nudge.rate < 0.2) {
+    add('info', 'nudge-low', `现查提示转化率 ${(m.nudge.rate * 100).toFixed(0)}%（${m.nudge.converted}/${m.nudge.fired}）`);
+  }
   if (m.semantic.injectCalls >= 20 && m.semantic.degraded / Math.max(1, m.semantic.injectCalls) > 0.1) {
     add('warn', 'semantic-degrade', `语义通道降级 ${m.semantic.degraded} 次，占注入轮 >10%`);
   }
@@ -199,6 +221,7 @@ export function formatMetrics(m, h) {
     `唤醒轮 ${m.inject.rounds} · 注入覆盖率 ${p(m.inject.coverage)} · 平均注入 ${m.inject.avgChars} 字`,
     `复查命中率 ${p(m.usage.conversion)}（repeat ${m.usage.repeat} / bad ${m.usage.bad} / silent ${m.usage.silent}）`,
     `主动查询 ${m.proactive.calls} 次（${m.proactive.perHundredRounds}/百轮，命中率 ${p(m.proactive.hitRate)}）`,
+    `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）`,
     `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
     `健康：${h.level === 'ok' ? '正常' : h.level}`
   ];
