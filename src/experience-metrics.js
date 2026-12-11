@@ -64,7 +64,7 @@ function pct(a, b) {
  * @param {string} stateDir
  * @param {{window?:number, ecfg?:object}} [opt] window = 看最近多少轮（默认全部，账本本身有界）
  */
-export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null } = {}) {
+export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null, reuse = null } = {}) {
   const w = Math.max(20, Number(window) || 500);
   const inject = readJsonl(path.join(expDir(stateDir), 'inject-stats.jsonl'), { limit: w });
   const usage = readJsonl(path.join(expDir(stateDir), 'usage.jsonl'), { limit: 4000 });
@@ -105,8 +105,8 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null 
   const toolHits = toolCalls.filter((r) => (Number(r.n) || 0) > 0).length;
   const injectCalls = recall.filter((r) => r.via === 'inject');
 
-  // 回流只覆盖"注入过"的轮次，主动查询那部分没有 usage 信号（宿主自己查到的东西
-  // 是否用上了，现在还没办法判——这是下一步，不在这里假装能算）。
+  // 回流只覆盖"注入过"的轮次；主动查询那部分 2026-12-12 补上了（recall-use.jsonl，
+  // 由调用方算好传进来，理由同上：这个模块只报数，不去依赖 recall-usage 模块）。
   const perHundred = rounds ? Number(((toolCalls.length / rounds) * 100).toFixed(1)) : 0;
 
   // ── 提示侧（2026-12-11 晚）：提了"可以现查"，宿主真的去查了吗 ────────────
@@ -141,6 +141,8 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null 
       calls: toolCalls.length, hitCalls: toolHits,
       hitRate: pct(toolHits, toolCalls.length),
       perHundredRounds: perHundred,
+      // 查回来的东西有没有用上（批次级 + 条目级），由调用方从 recall-use 账本算好传入。
+      reuse: reuse || null,
       ratio: toolCalls.length + injectCalls.length
         ? pct(toolCalls.length, toolCalls.length + injectCalls.length)
         : null
@@ -207,6 +209,13 @@ export function healthOf(m, { ecfg = {} } = {}) {
   if (m.semantic.injectCalls >= 20 && m.semantic.degraded / Math.max(1, m.semantic.injectCalls) > 0.1) {
     add('warn', 'semantic-degrade', `语义通道降级 ${m.semantic.degraded} 次，占注入轮 >10%`);
   }
+  // 主动查询的「用上了」（2026-12-12）：查得勤不等于查得有用。样本够 5 批才判。
+  const ru = m.proactive?.reuse;
+  if (ru && (ru.withIds ?? 0) >= 5 && ru.batchRate !== null && ru.batchRate < 0.15) {
+    add('warn', 'recall-unused', `主动查询给了 ${ru.withIds} 批经验，只有 ${ru.batchesUsed} 批后来被用上——召回选得不准`);
+  } else if (ru && (ru.withIds ?? 0) >= 5 && ru.empty >= (ru.withIds ?? 0)) {
+    add('info', 'recall-empty', `主动查询空手 ${ru.empty} 次（给过结果的 ${ru.withIds} 次）——宿主查的词和库里场景对不上`);
+  }
   // 信任复核队列：堆着没人处理才算问题；刚堆几小时不用喊。
   if (m.trust?.pending >= 3 && (m.trust.days ?? 0) >= 7) {
     add('warn', 'trust-queue-aging', `信任复核队列 ${m.trust.pending} 条待处理，最老一条 ${m.trust.days} 天——低信任经验在等裁决`);
@@ -230,6 +239,9 @@ export function formatMetrics(m, h) {
     `唤醒轮 ${m.inject.rounds} · 注入覆盖率 ${p(m.inject.coverage)} · 平均注入 ${m.inject.avgChars} 字`,
     `复查命中率 ${p(m.usage.conversion)}（repeat ${m.usage.repeat} / bad ${m.usage.bad} / silent ${m.usage.silent}）`,
     `主动查询 ${m.proactive.calls} 次（${m.proactive.perHundredRounds}/百轮，命中率 ${p(m.proactive.hitRate)}）`,
+    ...(m.proactive.reuse
+      ? [`召回后用上 ${m.proactive.reuse.batchesUsed ?? 0}/${m.proactive.reuse.withIds ?? 0} 批（批次 ${p(m.proactive.reuse.batchRate)} · 条目 ${p(m.proactive.reuse.itemRate)} · 空手 ${m.proactive.reuse.empty ?? 0} 次）`]
+      : []),
     `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）`,
     `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
     // 没传就不印 —— 内核侧调用方不给这段，屏上不该凭空多一行 0。
