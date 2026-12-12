@@ -154,7 +154,7 @@ async function embedQuery(text, sem, log, embed = bailianEmbed) {
  *
  * @returns {Promise<Array>} 与 recallExperiences 同形状（带 _score）
  */
-export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, sem = SEMANTIC_DEFAULTS, log = () => {}, embed = bailianEmbed, warm = true } = {}) {
+export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, sem = SEMANTIC_DEFAULTS, log = () => {}, embed = bailianEmbed, warm = true, trace = true } = {}) {
   const t0 = Date.now();
   let mode = { sem: false, degrade: false, vec: 0, items: 0 };
   const finish = (list) => {
@@ -162,7 +162,12 @@ export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DE
     // 库里有几成条目带向量——这三个数是"语义通道有没有在干活"的唯一证据。
     // vec / items 分开记：覆盖率必须在面板里现算，别把"条数"当"比例"。
     // ms 记的是整条链路的耗时（含 embed 网络调用），这才是真正加在唤醒上的延迟（2026-12-12）。
-    try { recordRecall(stateDir, { via: 'inject', n: list.length, qlen: String(queryText || '').length, ms: Date.now() - t0, ...mode }); } catch { /* 观测不影响注入 */ }
+    // trace=false（2026-12-12，ADR-0023）：基准/脚本调召回时不许写线上账本。
+    // 踩过一次：跑 `memory-abs-bench --sem` 的 44 次召回全进了 recall.jsonl，
+    // 把注入 p95 拉到 497ms，面板立刻多了条假告警——账本是线上行为的证据，不是跑分的草稿纸。
+    if (trace) {
+      try { recordRecall(stateDir, { via: 'inject', n: list.length, qlen: String(queryText || '').length, ms: Date.now() - t0, ...mode }); } catch { /* 观测不影响注入 */ }
+    }
     return list;
   };
   const literal = recallExperiences(stateDir, queryText, { ecfg, limit, scope });
@@ -194,18 +199,33 @@ export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DE
     const boost = new Map();
     const admit = new Set();
     let best = 0;
+    let bestId = '';
     for (const it of pool) {
       const cur = cache.items[it.id];
       if (!cur || !Array.isArray(cur.v) || cur.v.length !== qv.length) continue;
       if (cur.h !== hashText(itemText(it))) continue; // 场景改过、向量还没重算 → 不信
       const c = cosine(qv, cur.v);
       if (!(c > 0)) continue;
-      best = Math.max(best, c);
+      if (c > best) { best = c; bestId = it.id; }
       boost.set(it.id, c * sem.weight);
       if (c >= sem.admitGate) admit.add(it.id);
     }
     if (!boost.size) { mode.degrade = true; return finish(literal); }
-    return finish(recallExperiences(stateDir, queryText, { ecfg, limit, scope, rankBoost: boost, admitExtra: admit }));
+    const hit = recallExperiences(stateDir, queryText, { ecfg, limit, scope, rankBoost: boost, admitExtra: admit });
+    if (hit.length) return finish(hit);
+    // 零命中兜底（2026-12-12，ADR-0023）：字面与语义都没进来时，把"最接近的那一条"
+    // 单独放行。门槛 fallbackGate 低于 admitGate，因为这里只给 1 条、且是"完全没有"时的
+    // 最后一块垫子——宁可给宿主一条弱相关的,也不要整段空白让宿主凭上下文硬答。
+    // 关法：config.experience.fallbackEnabled = false（或 fallbackGate 调到 0.9 等于没用）。
+    if (ecfg?.fallbackEnabled !== false && bestId && best >= Number(ecfg?.fallbackGate ?? 0.45)) {
+      const fb = recallExperiences(stateDir, queryText, { ecfg, limit: 1, scope, admitExtra: new Set([bestId]) });
+      if (fb.length) {
+        mode.fallback = true;
+        mode.fbCos = Number(best.toFixed(3));
+        return finish(fb);
+      }
+    }
+    return finish(hit);
   } catch (e) {
     log(`[语义召回] 降级为字面召回：${e?.message ?? e}`);
     mode.degrade = true;

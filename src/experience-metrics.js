@@ -44,6 +44,10 @@ export function recordRecall(stateDir, entry = {}, { keep = 2000 } = {}) {
       vec: Number(entry.vec) || 0,
       items: Number(entry.items) || 0,
       qlen: Number(entry.qlen) || 0,
+      // 零命中兜底（2026-12-12，ADR-0023）：这一条不是字面/语义按正常门槛命中的，
+      // 是"一条都没召回时垫的那一条"。必须单记，否则注入覆盖率会虚高，
+      // 也看不出"兜底给的这条后来有用没用"。
+      fb: entry.fallback === true,
       // 检索耗时（2026-12-12）：Zep 把 p95 延迟当一等指标，我们以前只有"召回几条"没有"花了多久"。
       // 单位毫秒，0 表示这次没量（老账本的行都是 0，统计时按有值的样本算分位）。
       ms: Math.max(0, Math.round(Number(entry.ms) || 0))
@@ -174,7 +178,12 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
     at: Date.now(),
     window: w,
     inject: {
-      rounds, hitRounds, coverage: pct(hitRounds, rounds), avgChars, overBudget, squeezed
+      rounds, hitRounds, coverage: pct(hitRounds, rounds), avgChars, overBudget, squeezed,
+      // 兜底注入（ADR-0023）：正常门槛一条没进、靠"最接近那条"垫上的次数。
+      // 单列出来才能回答"覆盖率涨的那几个点是真命中还是垫出来的"。
+      // 来源是 recall.jsonl（语义召回每次一行），不是 inject-stats——后者记的是"最后注进去几条"，
+      // 分不清那条是门槛命中还是垫的。
+      fallback: recall.filter((r) => r?.via === 'inject' && r?.fb === true).length
     },
     usage: {
       repeat, bad, silent, judged, badLoose,
@@ -241,6 +250,13 @@ export function healthOf(m, { ecfg = {} } = {}) {
   }
   if (m.usage.repeat === 0 && m.usage.judged >= 20) {
     add('info', 'no-recurrence', `样本里 0 次场景复现（silent ${m.usage.silent}/${m.usage.judged}）——经验场景与日常对话不重叠，命中率这条暂时不能当主指标`);
+  }
+  // 兜底占比（ADR-0023）：如果"命中"里多数是垫出来的，说明正常门槛对真实对话几乎无效，
+  // 覆盖率那个数就成了假繁荣。样本够 20 轮命中才判。
+  if (m.inject.hitRounds >= 20 && m.inject.fallback / Math.max(1, m.inject.hitRounds) > 0.5) {
+    add('warn', 'fallback-heavy', `注入命中里 ${m.inject.fallback}/${m.inject.hitRounds} 是零命中兜底——正常门槛对真实对话几乎没命中，该看场景表述而不是继续垫`);
+  } else if (m.inject.fallback > 0) {
+    add('info', 'fallback-used', `兜底垫了 ${m.inject.fallback} 轮（命中 ${m.inject.hitRounds} 轮里的少数）——正常门槛仍是主力`);
   }
   if (m.usage.judged >= 20 && m.usage.wrongRate !== null && m.usage.wrongRate > 0.2) {
     add('warn', 'high-wrong', `判错率 ${(m.usage.wrongRate * 100).toFixed(1)}%，召回时机有问题`);
@@ -316,7 +332,7 @@ function fmtMs(part) {
 export function formatMetrics(m, h) {
   const p = (v) => (v === null ? '—' : `${(v * 100).toFixed(1)}%`);
   const lines = [
-    `唤醒轮 ${m.inject.rounds} · 注入覆盖率 ${p(m.inject.coverage)} · 平均注入 ${m.inject.avgChars} 字`,
+    `唤醒轮 ${m.inject.rounds} · 注入覆盖率 ${p(m.inject.coverage)} · 平均注入 ${m.inject.avgChars} 字${m.inject.fallback ? ` · 其中兜底 ${m.inject.fallback} 轮` : ''}`,
     `复查命中率 ${p(m.usage.conversion)}（repeat ${m.usage.repeat} / bad ${m.usage.bad} / silent ${m.usage.silent}）${m.usage.badLoose ? ` · 另有口水否定 ${m.usage.badLoose} 条不计` : ''}`,
     `主动查询 ${m.proactive.calls} 次（${m.proactive.perHundredRounds}/百轮，命中率 ${p(m.proactive.hitRate)}）`,
     ...(m.proactive.reuse
