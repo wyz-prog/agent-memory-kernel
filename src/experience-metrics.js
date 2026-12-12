@@ -48,6 +48,9 @@ export function recordRecall(stateDir, entry = {}, { keep = 2000 } = {}) {
       // 是"一条都没召回时垫的那一条"。必须单记，否则注入覆盖率会虚高，
       // 也看不出"兜底给的这条后来有用没用"。
       fb: entry.fallback === true,
+      // 降级原因（2026-12-12，ADR-0025）：压了查询超时后降级率会涨，
+      // 要能分清"我们主动放弃（timeout）"和"接口坏了（error）"，否则没法判断门槛是否该松。
+      dw: entry.degradeWhy || '',
       // 检索耗时（2026-12-12）：Zep 把 p95 延迟当一等指标，我们以前只有"召回几条"没有"花了多久"。
       // 单位毫秒，0 表示这次没量（老账本的行都是 0，统计时按有值的样本算分位）。
       ms: Math.max(0, Math.round(Number(entry.ms) || 0))
@@ -214,6 +217,9 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
       injectCalls: injectCalls.length,
       withSem: injectCalls.filter((r) => r.sem).length,
       degraded: injectCalls.filter((r) => r.degrade).length,
+      // 降级分因（ADR-0025）：timeout = 我们主动放弃（压了查询超时），error = 接口真坏。
+      degradedByTimeout: injectCalls.filter((r) => r.degrade && r.dw === 'timeout').length,
+      degradedByError: injectCalls.filter((r) => r.degrade && r.dw === 'error').length,
       vectorCoverage: (() => {
         const vec = injectCalls.reduce((a, r) => a + (Number(r.vec) || 0), 0);
         const items = injectCalls.reduce((a, r) => a + (Number(r.items) || 0), 0);
@@ -286,7 +292,12 @@ export function healthOf(m, { ecfg = {} } = {}) {
     add('info', 'nudge-low', `现查提示转化率 ${(m.nudge.rate * 100).toFixed(0)}%（${m.nudge.converted}/${m.nudge.fired}）`);
   }
   if (m.semantic.injectCalls >= 20 && m.semantic.degraded / Math.max(1, m.semantic.injectCalls) > 0.1) {
-    add('warn', 'semantic-degrade', `语义通道降级 ${m.semantic.degraded} 次，占注入轮 >10%`);
+    const t = m.semantic.degradedByTimeout;
+    const e = m.semantic.degradedByError;
+    const why = t > e
+      ? `其中 ${t} 次是我们主动超时放弃（查询超时），不是接口坏了`
+      : `其中 ${e} 次是接口真错`;
+    add('warn', 'semantic-degrade', `语义通道降级 ${m.semantic.degraded} 次，占注入轮 >10%——${why}`);
   }
   // 主动查询的「用上了」（2026-12-12）：查得勤不等于查得有用。样本够 5 批才判。
   const ru = m.proactive?.reuse;
@@ -339,7 +350,7 @@ export function formatMetrics(m, h) {
       ? [`召回后用上 ${m.proactive.reuse.batchesUsed ?? 0}/${m.proactive.reuse.withIds ?? 0} 批（批次 ${p(m.proactive.reuse.batchRate)} · 条目 ${p(m.proactive.reuse.itemRate)} · 空手 ${m.proactive.reuse.empty ?? 0} 次）`]
       : []),
     `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）${m.nudge.suppressed ? ` · 另有 ${m.nudge.suppressed} 次场面被节流挡下（共 ${m.nudge.eligible} 次）` : ''}`,
-    `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
+    `语义通道：降级 ${m.semantic.degraded} 次${m.semantic.degradedByTimeout ? `（超时 ${m.semantic.degradedByTimeout}${m.semantic.degradedByError ? ` / 错 ${m.semantic.degradedByError}` : ''}）` : ''} · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
     // 成本侧（2026-12-12）：延迟与上下文成本是 Zep 的一等指标，没量就别吹"生产可用"。
     ...(m.cost
       ? [`成本：注入侧 ${fmtMs(m.cost.inject)} · 主动查 ${fmtMs(m.cost.tool)} · 每轮注入 ≈${m.cost.tokensPerRound} token${m.cost.tokensBudget ? `（预算 ${m.cost.tokensBudget}）` : ''}`]

@@ -32,6 +32,11 @@ export const SEMANTIC_DEFAULTS = {
   // 参与排序的权重上限：cos * weight 加进 score（score 的主项是 sim*0.6）。
   weight: 0.25,
   timeoutMs: 1500,
+  // 查询侧单独的超时（2026-12-12，ADR-0025）：唤醒时这一步的耗时**直接加在首字上**，
+  // 实测 p50 158ms / p95 411ms，把面板的 slow-recall 线（p95 300ms）一直顶红。
+  // 批量建向量可以慢（一次几十条、在后台补），查询不行——超时就退回字面，
+  // 少一轮语义只是排序略差，拖慢首字是每句都能感觉到的。
+  queryTimeoutMs: 280,
   maxPerRun: 64,
   batch: 10
 };
@@ -139,7 +144,7 @@ export function _clearQueryCache() { queryCache.clear(); }
 async function embedQuery(text, sem, log, embed = bailianEmbed) {
   const h = hashText(text);
   if (queryCache.has(h)) return queryCache.get(h);
-  const r = await embed({ input: [text], model: sem.model, dimensions: sem.dim, timeoutMs: sem.timeoutMs, log });
+  const r = await embed({ input: [text], model: sem.model, dimensions: sem.dim, timeoutMs: sem.queryTimeoutMs ?? sem.timeoutMs, log });
   const v = r?.vectors?.[0];
   if (!Array.isArray(v) || v.length !== sem.dim) return null;
   queryCache.set(h, v);
@@ -229,6 +234,9 @@ export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DE
   } catch (e) {
     log(`[语义召回] 降级为字面召回：${e?.message ?? e}`);
     mode.degrade = true;
+    // 区分"超时"与"真错"（2026-12-12，ADR-0025）：压了查询超时之后，
+    // 降级率一定会涨一点，必须能看出涨的是主动放弃还是接口坏了，否则没法调门槛。
+    mode.degradeWhy = /abort|timeout|timed out/i.test(String(e?.name || '') + String(e?.message || '')) ? 'timeout' : 'error';
     return finish(literal);
   }
 }
