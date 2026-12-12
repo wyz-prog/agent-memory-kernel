@@ -274,9 +274,29 @@ function normalizeItem(it) {
     when: typeof it.when === 'string' ? it.when : '',
     conf: Number.isFinite(Number(it.conf)) ? Number(it.conf) : 0.5,
     noInject: it.noInject === true,
+    // 双时态（2026-12-12）：三个时间点，缺就是 null，不补 0（补 0 = 1970 年就生效）。
+    validAt: Number(it.validAt) > 0 ? Number(it.validAt) : null,
+    invalidAt: Number(it.invalidAt) > 0 ? Number(it.invalidAt) : null,
+    expiredAt: Number(it.expiredAt) > 0 ? Number(it.expiredAt) : null,
     // 老条目没有 source：读出来补 unknown，不因缺字段被过滤。
     source: normalizeSource(it.source)
   };
+}
+
+/**
+ * 双时态判据：这条经验在 at 这个时刻算不算数。
+ * validAt（缺省 createdAt）≤ at 且 at 早于 min(invalidAt, expiredAt)。
+ * 两个时间都没有的对象直接 false——不知道它算什么，不猜。
+ */
+export function liveAt(item, at = Date.now()) {
+  if (!item) return false;
+  const start = Number(item.validAt) > 0
+    ? Number(item.validAt)
+    : Number(item.createdAt) > 0 ? Number(item.createdAt) : 0;
+  if (!start) return false;
+  const ends = [item.invalidAt, item.expiredAt].map((v) => Number(v) || 0).filter((v) => v > 0);
+  const end = ends.length ? Math.min(...ends) : Infinity;
+  return at >= start && at < end;
 }
 
 export function loadExperiences(stateDir, ecfg = EXPERIENCE_DEFAULTS) {
