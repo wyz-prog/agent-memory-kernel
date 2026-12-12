@@ -43,7 +43,10 @@ export function recordRecall(stateDir, entry = {}, { keep = 2000 } = {}) {
       // 否则一旦把"条数"当"比例"，就会出现 12800% 这种数。
       vec: Number(entry.vec) || 0,
       items: Number(entry.items) || 0,
-      qlen: Number(entry.qlen) || 0
+      qlen: Number(entry.qlen) || 0,
+      // 检索耗时（2026-12-12）：Zep 把 p95 延迟当一等指标，我们以前只有"召回几条"没有"花了多久"。
+      // 单位毫秒，0 表示这次没量（老账本的行都是 0，统计时按有值的样本算分位）。
+      ms: Math.max(0, Math.round(Number(entry.ms) || 0))
     };
     fs.appendFileSync(file, JSON.stringify(row) + '\n', 'utf8');
     const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
@@ -57,6 +60,36 @@ export function recordRecall(stateDir, entry = {}, { keep = 2000 } = {}) {
 
 function pct(a, b) {
   return b ? Number((a / b).toFixed(3)) : null;
+}
+
+/** 分位数（最近邻取值，不插值）。空数组回 null——"没量"和"量出来是 0"必须分开。 */
+function quantile(sorted, q) {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.round((sorted.length - 1) * q)));
+  return sorted[idx];
+}
+
+/**
+ * 成本侧汇总（2026-12-12）。
+ * - 延迟：注入侧（含 embed 网络调用）与主动查询侧分开报，p50/p95 各一份。
+ * - 上下文 token：按注入字符数估算，汉字≈1 token（宁高勿低，用来防"每轮塞一大段还自我感觉良好"）。
+ */
+function latencyOf(recall, inject) {
+  const ms = (rows) => rows.map((r) => Number(r?.ms) || 0).filter((v) => v > 0).sort((a, b) => a - b);
+  const pick = (rows) => {
+    const arr = ms(rows);
+    return { n: arr.length, p50: quantile(arr, 0.5), p95: quantile(arr, 0.95), max: arr.length ? arr[arr.length - 1] : null };
+  };
+  const tokensPerRound = inject.length
+    ? Math.round(inject.reduce((a, r) => a + (Number(r?.expChars) || 0), 0) / inject.length)
+    : 0;
+  return {
+    inject: pick(recall.filter((r) => r.via === 'inject')),
+    tool: pick(recall.filter((r) => r.via === 'tool')),
+    tokensPerRound,
+    // 预算上限也折成 token，方便和实测并排看（注入侧本来就按字符封顶）。
+    tokensBudget: null
+  };
 }
 
 /**
@@ -124,6 +157,11 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
     .sort((a, b) => b.score - a.score || b.repeat - a.repeat)
     .slice(0, 5);
 
+  // ── 成本侧（2026-12-12）：Zep 把"p95 延迟"和"上下文 token"当一等指标，我们以前两个都没量。
+  // 延迟只取有 ms 的样本（老账本行与未改的调用点都是 0，不能当 0 毫秒混进分位数里）。
+  const cost = latencyOf(recall, inject);
+  cost.tokensBudget = Number(ecfg?.injectMaxChars) || null;
+
   return {
     at: Date.now(),
     window: w,
@@ -166,6 +204,8 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
     // 改库前信任复核（2026-12-12）：队列里堆了多少、多少条被降过级。
     // 由调用方算好传进来 —— 这个模块只负责"报数"，不该反过来依赖 trust 模块。
     trust,
+    // 成本侧（2026-12-12）：注入/主动查询两侧的 p50·p95 延迟 + 每轮注入 token 估算。
+    cost,
     top
   };
 }
@@ -225,6 +265,18 @@ export function healthOf(m, { ecfg = {} } = {}) {
   if (m.inject.overBudget > 0) {
     add('info', 'over-budget', `${m.inject.overBudget} 轮注入超预算被压`);
   }
+  // 延迟（2026-12-12）：注入链路的 p95 是用户能感知的那一段（唤醒 → 拼进提示词）。
+  // 300ms 是个保守线：超过它说明 embed 调用或库扫描在拖回复首字，不是"可以更好"而是"该查"。
+  const p95 = m.cost?.inject?.p95;
+  if ((m.cost?.inject?.n ?? 0) >= 20 && p95 !== null && p95 > 300) {
+    add('warn', 'slow-recall', `注入侧召回 p95 ${p95}ms（样本 ${m.cost.inject.n}），首字延迟会被它拖`);
+  }
+  // 上下文成本：每轮注入的 token 估算，超过预算一半要提醒（预算封顶不等于不贵）。
+  const tok = m.cost?.tokensPerRound ?? 0;
+  const budget = m.cost?.tokensBudget ?? 0;
+  if (budget > 0 && tok > budget * 0.5) {
+    add('info', 'heavy-inject', `每轮注入约 ${tok} token，已过半预算（${budget}）`);
+  }
   const ecfgOn = ecfg?.enabled !== false;
   if (!ecfgOn) add('warn', 'disabled', '经验层被配置关掉了');
 
@@ -233,6 +285,11 @@ export function healthOf(m, { ecfg = {} } = {}) {
 }
 
 /** 给人看的一段（控制台/终端共用一套措辞，避免两处说法不一致）。 */
+function fmtMs(part) {
+  if (!part || !part.n) return '没量（n=0）';
+  return `p50 ${part.p50}ms / p95 ${part.p95}ms（n ${part.n}）`;
+}
+
 export function formatMetrics(m, h) {
   const p = (v) => (v === null ? '—' : `${(v * 100).toFixed(1)}%`);
   const lines = [
@@ -244,6 +301,10 @@ export function formatMetrics(m, h) {
       : []),
     `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）`,
     `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
+    // 成本侧（2026-12-12）：延迟与上下文成本是 Zep 的一等指标，没量就别吹"生产可用"。
+    ...(m.cost
+      ? [`成本：注入侧 ${fmtMs(m.cost.inject)} · 主动查 ${fmtMs(m.cost.tool)} · 每轮注入 ≈${m.cost.tokensPerRound} token${m.cost.tokensBudget ? `（预算 ${m.cost.tokensBudget}）` : ''}`]
+      : []),
     // 没传就不印 —— 内核侧调用方不给这段，屏上不该凭空多一行 0。
     ...(m.trust
       ? [`信任复核：待处理 ${m.trust.pending ?? 0} 条 · 降级 ${m.trust.demoted ?? 0} 条（账本 ${m.trust.total ?? 0} 行）`]

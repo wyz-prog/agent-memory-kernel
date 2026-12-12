@@ -155,12 +155,14 @@ async function embedQuery(text, sem, log, embed = bailianEmbed) {
  * @returns {Promise<Array>} 与 recallExperiences 同形状（带 _score）
  */
 export async function semanticRecall(stateDir, queryText, { ecfg = EXPERIENCE_DEFAULTS, limit, scope, sem = SEMANTIC_DEFAULTS, log = () => {}, embed = bailianEmbed, warm = true } = {}) {
+  const t0 = Date.now();
   let mode = { sem: false, degrade: false, vec: 0, items: 0 };
   const finish = (list) => {
     // 面板埋点（2026-12-11 晚）：注入侧每次召回记一行，语义是否真跑了、降没降级、
     // 库里有几成条目带向量——这三个数是"语义通道有没有在干活"的唯一证据。
     // vec / items 分开记：覆盖率必须在面板里现算，别把"条数"当"比例"。
-    try { recordRecall(stateDir, { via: 'inject', n: list.length, qlen: String(queryText || '').length, ...mode }); } catch { /* 观测不影响注入 */ }
+    // ms 记的是整条链路的耗时（含 embed 网络调用），这才是真正加在唤醒上的延迟（2026-12-12）。
+    try { recordRecall(stateDir, { via: 'inject', n: list.length, qlen: String(queryText || '').length, ms: Date.now() - t0, ...mode }); } catch { /* 观测不影响注入 */ }
     return list;
   };
   const literal = recallExperiences(stateDir, queryText, { ecfg, limit, scope });
