@@ -149,9 +149,12 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
 
   // ── 提示侧（2026-12-11 晚）：提了"可以现查"，宿主真的去查了吗 ────────────
   // 只认 15 分钟内的查询：提示过夜再查不能算这条提示的功劳。
+  // 2026-12-12：账本里开始混进 fired:false 的抑制行（cue 命中但被冷却/日上限/概率挡掉）。
+  // 它们**不是提示**，是分母——有分母才谈得上"该查的场合宿主查没查"，否则 0 次永远判不出对错。
+  const nudgeFired = nudges.filter((n) => n?.fired !== false);
   const WINDOW = 15 * 60 * 1000;
   let converted = 0;
-  for (const n of nudges) {
+  for (const n of nudgeFired) {
     const at = Number(n?.at) || 0;
     if (!at) continue;
     if (toolCalls.some((r) => { const t = Number(r?.at) || 0; return t >= at && t - at <= WINDOW; })) converted++;
@@ -191,9 +194,12 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
         : null
     },
     nudge: {
-      fired: nudges.length,
+      fired: nudgeFired.length,
       converted,
-      rate: pct(converted, nudges.length)
+      rate: pct(converted, nudgeFired.length),
+      // 分母：cue 命中（出现了"该现查"的场面）的总次数，含被节流挡掉的。
+      eligible: nudges.length,
+      suppressed: nudges.length - nudgeFired.length
     },
     semantic: {
       injectCalls: injectCalls.length,
@@ -244,11 +250,18 @@ export function healthOf(m, { ecfg = {} } = {}) {
   if (m.usage.badLoose > 0) {
     add('info', 'loose-negation', `另有 ${m.usage.badLoose} 条口水否定（不对/又来了，但跟注入条目不同题）——只留痕，不计入判错率`);
   }
+  // 主动查询（2026-12-12 口径修正）：以前只要有 50 轮就判"宿主一次没查过"=warn。
+  // 但分母从来没记过——上线一天提示账本 0 行，谁也说不清是"宿主不肯查"还是"根本没这种场合"。
+  // 现在只认"出现过该现查的场面"（nudge.eligible）才判；一场面都没有时降成 info，明说没量到。
   if (m.inject.rounds >= 50 && m.proactive.calls === 0) {
-    add('warn', 'no-proactive', '宿主自己一次都没主动查过记忆（再查一遍 0 次）');
+    if (m.nudge.eligible >= 10) {
+      add('warn', 'no-proactive', `该现查的场面出现 ${m.nudge.eligible} 次，宿主一次都没查过（再查一遍 0 次）`);
+    } else {
+      add('info', 'no-occasion', `这 ${m.inject.rounds} 轮里没量到"该现查"的场面（提示账本 ${m.nudge.eligible} 行）——主动查询 0 次是没机会，不是不肯查`);
+    }
   }
-  if (m.inject.rounds >= 50 && m.proactive.perHundredRounds < 1) {
-    add('info', 'low-proactive', `主动查询 ${m.proactive.perHundredRounds} 次/百轮，偏低`);
+  if (m.inject.rounds >= 50 && m.proactive.perHundredRounds < 1 && m.proactive.calls > 0) {
+    add('info', 'low-proactive', `主动查询 ${m.proactive.perHundredRounds} 次/百轮，偏低（场面 ${m.nudge.eligible} 次）`);
   }
   // 提示了却一次没查：说明"提示"没有变成动作，得换触发条件或换措辞，不是加更多提示。
   if (m.nudge.fired >= 10 && m.nudge.converted === 0) {
@@ -309,7 +322,7 @@ export function formatMetrics(m, h) {
     ...(m.proactive.reuse
       ? [`召回后用上 ${m.proactive.reuse.batchesUsed ?? 0}/${m.proactive.reuse.withIds ?? 0} 批（批次 ${p(m.proactive.reuse.batchRate)} · 条目 ${p(m.proactive.reuse.itemRate)} · 空手 ${m.proactive.reuse.empty ?? 0} 次）`]
       : []),
-    `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）`,
+    `现查提示 ${m.nudge.fired} 次 · 真去查 ${m.nudge.converted} 次（转化 ${p(m.nudge.rate)}）${m.nudge.suppressed ? ` · 另有 ${m.nudge.suppressed} 次场面被节流挡下（共 ${m.nudge.eligible} 次）` : ''}`,
     `语义通道：降级 ${m.semantic.degraded} 次 · 向量覆盖 ${p(m.semantic.vectorCoverage)}`,
     // 成本侧（2026-12-12）：延迟与上下文成本是 Zep 的一等指标，没量就别吹"生产可用"。
     ...(m.cost

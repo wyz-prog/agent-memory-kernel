@@ -105,12 +105,19 @@ export function recallNudge({ stateDir, key = '', recent = '', hits = 0, cfg = n
   const cue = detectCue(recent, nc.cues);
   if (!cue) return '';
 
+  // 2026-12-12：被挡掉的也要留一行（fired:false）。上线一天账本 0 行，面板只能说
+  // "宿主一次没查"，却答不出"到底该查的场合出现过没有"——没有分母，0 次就没法判。
+  const suppress = (why) => {
+    record(stateDir, { at, key, cue, fired: false, why }, nc.statsKeep);
+    return '';
+  };
+
   const prev = Number(lastAtByKey.get(key) || 0);
-  if (prev && at - prev < nc.minGapMs) return '';
+  if (prev && at - prev < nc.minGapMs) return suppress('gap');
   const d = new Date(at).toISOString().slice(0, 10);
   if (d !== dayKey) { dayKey = d; dayCount = 0; }
-  if (dayCount >= nc.maxPerDay) return '';
-  if (Math.random() >= nc.prob) return '';
+  if (dayCount >= nc.maxPerDay) return suppress('day');
+  if (Math.random() >= nc.prob) return suppress('prob');
 
   lastAtByKey.set(key, at);
   dayCount += 1;
