@@ -29,6 +29,12 @@ export const FEEDBACK_DEFAULTS = Object.freeze({
     '别这样', '别这么', '又来了', '别再说', '不是这样', '不对', '说错了',
     '别闹', '别整这套', '不喜欢你这么说', '换个说法', '别学我'
   ],
+  // 否定的"就近上下文"窗口（字符）。2026-12-12：线上 11 条 bad 全是「群里有人说了个否定词」
+  // 就判整轮注入错，跟注入的条目半点关系没有（实测 '又来了' 6 次、'不对' 3 次）。
+  // 改成只在"否定词周围这一段话和注入场景说的是同一件事"时才计 bad——
+  // 度量的是"这条经验被同题材否定"，不是"群里今天有人说了一句不对"。
+  negationWindow: 14,
+  negationMinSim: 0.15,
   // 同一场景族的判定线：和 recall 的 minSim 同源思路，但这里判的是「这轮又碰上了」
   sameSceneSim: 0.35,
   // 隔几轮还没再碰上就算 silent（不惩罚，只记账）
@@ -51,6 +57,8 @@ export function resolveFeedbackConfig(cfg) {
       ? r.negationPatterns.map((s) => String(s)).filter(Boolean)
       : FEEDBACK_DEFAULTS.negationPatterns,
     sameSceneSim: num(r.sameSceneSim, FEEDBACK_DEFAULTS.sameSceneSim, 0, 1),
+    negationWindow: num(r.negationWindow, FEEDBACK_DEFAULTS.negationWindow, 0, 200),
+    negationMinSim: num(r.negationMinSim, FEEDBACK_DEFAULTS.negationMinSim, 0, 1),
     silentRounds: num(r.silentRounds, FEEDBACK_DEFAULTS.silentRounds, 1, 50),
     maxRows: num(r.maxRows, FEEDBACK_DEFAULTS.maxRows, 100, 20000),
     statsKeep: num(r.statsKeep, FEEDBACK_DEFAULTS.statsKeep, 50, 5000)
@@ -95,11 +103,36 @@ export function judgeTurn({ injected = null, text = '', roundsSince = 0, ecfg = 
 
   // ① 显式否定：优先级最高——对方明确说这次不对，就别再犹豫是不是巧合。
   // 归因 retrieval：话本身没错，是"这时候不该端出这条"（CHIME 的 credit attribution）。
+  // 2026-12-12 收紧：否定词必须落在"和注入场景同题"的就近上下文里才算数。
+  // 否则群里任何人随口一句「不对」「又来了」都会把上一轮注入记成判错，
+  // 面板上那条 22.9% 的判错率就是这么来的（11 条 bad 里没有一条和注入条目同题）。
   if (raw) {
+    const win = Math.max(0, Number(ecfg.negationWindow) || 0);
+    const need = Number.isFinite(Number(ecfg.negationMinSim)) ? Number(ecfg.negationMinSim) : 0;
+    const scenes = Array.isArray(injected.scenes) ? injected.scenes.map((s) => bigrams(s)) : [];
+    let loose = null;
     for (const p of ecfg.negationPatterns || []) {
-      if (p && raw.includes(p)) {
-        return { signal: 'bad', reason: `negation:${p}`, attribution: 'retrieval', sim: 0, ids };
+      if (!p) continue;
+      const at = raw.indexOf(p);
+      if (at < 0) continue;
+      // 窗口按"这一段话"取：否定词前后各 win 字，够判它是在说哪件事。
+      const ctx = raw.slice(Math.max(0, at - win), Math.min(raw.length, at + p.length + win));
+      const ctxB = bigrams(ctx);
+      let best = 0;
+      for (const sc of scenes) {
+        const s = overlap(ctxB, sc);
+        if (s > best) best = s;
       }
+      if (best >= need) {
+        return { signal: 'bad', strict: true, reason: `negation:${p}@scene${best.toFixed(2)}`, attribution: 'retrieval', sim: best, ids };
+      }
+      // 不同题：仍然记 bad，但标 strict:false（旧口径）。为什么不干脆丢掉——
+      // 「别这样」「又来了」确实有可能是冲宿主来的，只是单看文字分不清；
+      // 丢掉就等于我们假装没人不满过。所以留着留痕，但**不算进判错率**（见 metrics）。
+      if (!loose) loose = { p, best };
+    }
+    if (loose) {
+      return { signal: 'bad', strict: false, reason: `negation:${loose.p}@loose`, attribution: 'retrieval', sim: loose.best, ids };
     }
   }
 
@@ -139,6 +172,8 @@ export function recordUsage(stateDir, entry = {}, { ecfg = FEEDBACK_DEFAULTS } =
       key: String(entry.key || ''),
       ids,
       signal: String(signal),
+      // 严格与否：只有 strict=true 的 bad 才进判错率（2026-12-12 口径修正）。
+      strict: entry.strict !== false,
       // CHIME 的 credit attribution：好的坏的先归到哪一环，不许笼统记"这次不行"。
       attribution: String(entry.attribution || 'none'),
       sim: Number(entry.sim) || 0,

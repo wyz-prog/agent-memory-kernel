@@ -117,13 +117,18 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
     : 0;
 
   // ── 回流侧（分母：有效判定 = repeat + bad + silent）─────────────────
+  // 2026-12-12 口径修正：bad 分严格/宽松两种。只有"否定词落在与注入场景同题的上下文里"
+  // （strict=true）才算判错；其余是"群里有人随口说了句不对/又来了"，留着留痕但不进判错率。
+  // 老账本行没有 strict 字段（写在口径修正前，也没存原话、无法重判），一律按宽松处理。
   let repeat = 0; let bad = 0; let silent = 0;
+  let badLoose = 0;
   const byId = {};
   for (const r of usage) {
     const ids = Array.isArray(r?.ids) ? r.ids : [];
     if (r?.signal === 'repeat') repeat++;
-    else if (r?.signal === 'bad') bad++;
-    else if (r?.signal === 'silent') silent++;
+    else if (r?.signal === 'bad') {
+      if (r.strict === true) bad++; else badLoose++;
+    } else if (r?.signal === 'silent') silent++;
     else continue;
     for (const id of ids) {
       const cur = byId[id] || { repeat: 0, bad: 0, silent: 0 };
@@ -169,7 +174,7 @@ export function memoryMetrics(stateDir, { window = 500, ecfg = {}, trust = null,
       rounds, hitRounds, coverage: pct(hitRounds, rounds), avgChars, overBudget, squeezed
     },
     usage: {
-      repeat, bad, silent, judged,
+      repeat, bad, silent, judged, badLoose,
       // 主指标：召回里真被用上的比例。把 silent 放进分母是刻意的——
       // 只算 repeat/(repeat+bad) 会把"库里的东西多数没人用"这件事藏起来。
       conversion: pct(repeat, judged),
@@ -234,6 +239,11 @@ export function healthOf(m, { ecfg = {} } = {}) {
   if (m.usage.judged >= 20 && m.usage.wrongRate !== null && m.usage.wrongRate > 0.2) {
     add('warn', 'high-wrong', `判错率 ${(m.usage.wrongRate * 100).toFixed(1)}%，召回时机有问题`);
   }
+  // 宽松口径的 bad 只做留痕：以前拿它算判错率，结果是"群里有人说句不对"就算宿主错，
+  // 22.9% 那条警报就是这么来的（2026-12-12 查明，11 条没有一条与注入条目同题）。
+  if (m.usage.badLoose > 0) {
+    add('info', 'loose-negation', `另有 ${m.usage.badLoose} 条口水否定（不对/又来了，但跟注入条目不同题）——只留痕，不计入判错率`);
+  }
   if (m.inject.rounds >= 50 && m.proactive.calls === 0) {
     add('warn', 'no-proactive', '宿主自己一次都没主动查过记忆（再查一遍 0 次）');
   }
@@ -294,7 +304,7 @@ export function formatMetrics(m, h) {
   const p = (v) => (v === null ? '—' : `${(v * 100).toFixed(1)}%`);
   const lines = [
     `唤醒轮 ${m.inject.rounds} · 注入覆盖率 ${p(m.inject.coverage)} · 平均注入 ${m.inject.avgChars} 字`,
-    `复查命中率 ${p(m.usage.conversion)}（repeat ${m.usage.repeat} / bad ${m.usage.bad} / silent ${m.usage.silent}）`,
+    `复查命中率 ${p(m.usage.conversion)}（repeat ${m.usage.repeat} / bad ${m.usage.bad} / silent ${m.usage.silent}）${m.usage.badLoose ? ` · 另有口水否定 ${m.usage.badLoose} 条不计` : ''}`,
     `主动查询 ${m.proactive.calls} 次（${m.proactive.perHundredRounds}/百轮，命中率 ${p(m.proactive.hitRate)}）`,
     ...(m.proactive.reuse
       ? [`召回后用上 ${m.proactive.reuse.batchesUsed ?? 0}/${m.proactive.reuse.withIds ?? 0} 批（批次 ${p(m.proactive.reuse.batchRate)} · 条目 ${p(m.proactive.reuse.itemRate)} · 空手 ${m.proactive.reuse.empty ?? 0} 次）`]
